@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rank 1 of two, on the worker Spark, which serves nothing itself. Reads .env beside this file.
+# The two compose files differ only in --node-rank, --headless, VLLM_HOST_IP
+# and the API key: change anything else in both.
+name: qwen38-flash-next
+services:
+    vllm:
+        # By digest: the v0.35.0 tag was rebuilt on 2026-12-09, and this is
+        # the build everything here was measured on.
+        image: vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
+        container_name: qwen38-flash-next
+        # Looks up the RoCE GID index at each start (docs/link.md).
+        entrypoint:
+            - bash
+            - -c
+            - if i=$$(/roce-gid-index.sh); then export B12X_ROCE_GID_INDEX=$$i; fi; exec vllm serve "$$@"
+            - vllm
+        command:
+            - /hf/hub/models--local--Qwen3.8-Flash-Next-NVFP4-FP8dense/snapshots/fc694b54-fp8dense
+            - --served-model-name=qwen3.8-flash-next
+            - --host=0.0.0.0
+            - --port=8000
+            - --enable-prompt-tokens-details
+            - --max-model-len=262144
+            - --max-num-seqs=16
+            - --max-num-batched-tokens=8192
+            # 0.85 ran both Sparks out of memory during warm-up.
+            - --gpu-memory-utilization=0.80
+            - --kv-cache-dtype=auto
+            # No --mamba-ssm-cache-dtype: the SSM state stays the
+            # checkpoint's fp32. bf16 decodes faster and scored lower.
+            - --load-format=safetensors
+            - --safetensors-load-strategy=lazy
+            - --enable-chunked-prefill
+            - --enable-auto-tool-choice
+            - --tool-call-parser=qwen3_coder
+            - --reasoning-parser=qwen3
+            - --chat-template=/chat-template.jinja
+            # The vision encoder is replicated, not split: halved, its 4304
+            # dimension is no longer divisible by 16, as the NVFP4 kernels
+            # want.
+            - --mm-encoder-tp-mode=data
+            - --enable-expert-parallel
+            - --all2all-backend=allgather_reducescatter
+            - '--speculative-config={"method": "dflash", "model": "/hf/hub/models--incoai--Qwen3.8-Flash-Next-DFlash2/snapshots/a22a1744e85c17364dcc54a6a420af7135d4c7f6", "num_speculative_tokens": 6, "draft_lm_head_quantization": "nvfp4"}'
+            # bf16 in the checkpoint, quantized to FP8 at load.
+            - '--quantization-config={"targets": {"re:.*_hyper_connection\\.input_mix_weight_(up|down_block_inject)$$": "fp8_per_channel"}}'
+            - '--compilation-config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}'
+            - --distributed-executor-backend=mp
+            - --tensor-parallel-size=2
+            - --nnodes=2
+            - --node-rank=1
+            - --master-addr=${HEAD_LINK_IP:?set it in .env}
+            - --master-port=29501
+            - --headless
+        environment:
+            - VLLM_HOST_IP=${WORKER_LINK_IP:?set it in .env}
+            - HF_HOME=/hf
+            - HF_HUB_OFFLINE=1
+            - TRANSFORMERS_OFFLINE=1
+            # MiaAI-Lab measured breakable graphs slower and less steady on
+            # this model and hardware.
+            - VLLM_USE_BREAKABLE_CUDAGRAPH=0
+            - VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/tmp/fi_autotune
+            # Both PCIe halves of the cabled port. Do not pin
+            # NCCL_IB_GID_INDEX: the index moves (docs/link.md).
+            - NCCL_IB_HCA=${LINK_HCAS:?set it in .env}
+            - NCCL_SOCKET_IFNAME=${LINK_IFACE:?set it in .env}
+            - GLOO_SOCKET_IFNAME=${LINK_IFACE:?set it in .env}
+            # 0 puts the tensor-parallel collectives back on NCCL.
+            - VLLM_ENABLE_ROCE_ALLREDUCE=1
+        # NCCL and the rendezvous use the link's addresses.
+        network_mode: host
+        devices:
+            - nvidia.com/gpu=all
+            - /dev/infiniband
+        cap_add:
+            - IPC_LOCK
+        ulimits:
+            memlock: -1
+        ipc: host
+        # Empty on every start: with an autotune cache left from an earlier
+        # run, one rank can take hits the other does not, and both hang.
+        tmpfs:
+            - /tmp/fi_autotune
+        volumes:
+            - ./huggingface:/hf
+            - ./chat-template.jinja:/chat-template.jinja:ro
+            # vLLM's own files, patched by build.sh.
+            - ./overlay/model_executor/models/config.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/models/config.py:ro
+            - ./overlay/model_executor/layers/linear.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/linear.py:ro
+            - ./overlay/models/qwen4_exp/common/qsa_indexer.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/common/qsa_indexer.py:ro
+            - ./overlay/models/qwen4_exp/nvidia/model.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/model.py:ro
+            - ./overlay/models/qwen4_exp/nvidia/hyperconnection.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/hyperconnection.py:ro
+            - ./overlay/model_executor/layers/quantization/modelopt.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/modelopt.py:ro
+            - ./overlay/models/qwen4_exp/nvidia/ops/hc.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/ops/hc.py:ro
+            - ./overlay/model_executor/layers/quantization/utils/quant_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/utils/quant_utils.py:ro
+            - ./overlay/model_executor/layers/quantization/utils/gptq_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/utils/gptq_utils.py:ro
+            - ./overlay/model_executor/layers/quantization/utils/config_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/utils/config_utils.py:ro
+            - ./overlay/model_executor/layers/quantization/inc/config_parser.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/inc/config_parser.py:ro
+            - ./overlay/model_executor/layers/quantization/compressed_tensors/utils.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/compressed_tensors/utils.py:ro
+            - ./overlay/model_executor/layers/quantization/quark/quark.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/quark/quark.py:ro
+            - ./overlay/v1/worker/gpu/spec_decode/dflash/utils.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/spec_decode/dflash/utils.py:ro
+            - ./overlay/v1/worker/gpu/spec_decode/dspine/config.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/spec_decode/dspine/config.py:ro
+            - ./overlay/v1/worker/gpu/spec_decode/dflash2/config.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/spec_decode/dflash2/config.py:ro
+            - ./overlay/distributed/device_communicators/cuda_communicator.py:/usr/local/lib/python3.14/dist-packages/vllm/distributed/device_communicators/cuda_communicator.py:ro
+            - ./overlay/distributed/parallel_state.py:/usr/local/lib/python3.14/dist-packages/vllm/distributed/parallel_state.py:ro
+            - ./overlay/v1/worker/gpu_worker.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu_worker.py:ro
+            - ./roce/b12x_roce_all_reduce.py:/usr/local/lib/python3.14/dist-packages/vllm/distributed/device_communicators/b12x_roce_all_reduce.py:ro
+            - ./roce/roce-gid-index.sh:/roce-gid-index.sh:ro
+            # Compiled graphs and kernels, so a restart does not rebuild them.
+            - ./cache/vllm:/root/.cache/vllm
+            - ./cache/flashinfer:/root/.cache/flashinfer
+        logging:
+            driver: json-file
+            options:
+                max-size: 50m
+                max-file: "5"
+        restart: unless-stopped

@@ -1,0 +1,8 @@
+.env
+/cache/
+/chat-template.jinja
+/huggingface/
+/miaai/
+/overlay/
+/overlay.part/
+.idea

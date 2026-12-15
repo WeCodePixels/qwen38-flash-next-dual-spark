@@ -1,0 +1,26 @@
+--- a/chat_template.jinja
++++ b/chat_template.jinja
+@@ -44,9 +44,12 @@
+ {%- endif %}
+ {%- set reasoning_instructions = '' %}
+ {%- if enable_thinking is undefined or enable_thinking is true %}
+-    {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}
++    {%- set resolved_reasoning_effort = reasoning_effort|default('medium') %}
++    {%- if resolved_reasoning_effort == 'high' %}
++        {%- set resolved_reasoning_effort = 'xhigh' %}
++    {%- endif %}
+     {%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}
+-        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default), medium, and low.') }}
++        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh, medium (default), and low.') }}
+     {%- endif %}
+     {%- if resolved_reasoning_effort == 'xhigh' %}
+         {%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.' %}
+@@ -103,7 +106,7 @@
+     {%- set content = render_content(message.content, true)|trim %}
+     {%- if message.role == "system" %}
+         {%- if not loop.first %}
+-            {{- raise_exception('System message must be at the beginning.') }}
++            {{- '<|im_start|>system\n' + content + '<|im_end|>\n' }}
+         {%- endif %}
+     {%- elif message.role == "user" %}
+         {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>' + '\n' }}

@@ -1,0 +1,851 @@
+diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
+index cef74de..6a19c8b 100644
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -817,7 +817,8 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
+             disable_tp=disable_tp,
+         )
+         if padding_size:
+-            for param in (self.weight, self.bias):
++            # A quant method may store no `weight` (e.g. WNA16 `weight_packed`).
++            for param in (getattr(self, "weight", None), self.bias):
+                 if param is None:
+                     continue
+                 self._zero_output_padding(param)
+@@ -829,7 +830,9 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
+                 param.fill_on_reload = True
+ 
+     def _zero_output_padding(self, param: torch.Tensor) -> None:
+-        if self.padding_size and (param is self.weight or param is self.bias):
++        if self.padding_size and (
++            param is getattr(self, "weight", None) or param is self.bias
++        ):
+             param.data[-self.padding_size :].zero_()
+ 
+     @property
+diff --git a/vllm/model_executor/layers/quantization/compressed_tensors/utils.py b/vllm/model_executor/layers/quantization/compressed_tensors/utils.py
+index bc999c7..e6b62a1 100644
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/utils.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/utils.py
+@@ -9,6 +9,7 @@ from compressed_tensors.quantization import QuantizationStrategy
+ from torch.nn import Module
+ 
+ from vllm.model_executor.layers.quantization.utils.config_utils import (
++    checkpoint_shard_names,
+     find_matching_patterns,
+     is_equal_or_regex_match,
+ )
+@@ -160,7 +161,8 @@ def _match_fused_layer(
+ 
+     # expand path of unfused components
+     unfused_paths = [
+-        layer_name.replace(fused, unfused) for unfused in fused_mapping[fused]
++        layer_name.replace(fused, unfused)
++        for unfused in checkpoint_shard_names(fused_mapping, fused)
+     ]
+ 
+     # for each unfused component, find a match in targets
+diff --git a/vllm/model_executor/layers/quantization/inc/config_parser.py b/vllm/model_executor/layers/quantization/inc/config_parser.py
+index 2239a14..23b66c3 100644
+--- a/vllm/model_executor/layers/quantization/inc/config_parser.py
++++ b/vllm/model_executor/layers/quantization/inc/config_parser.py
+@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING
+ 
+ import regex as re
+ 
++from vllm.model_executor.layers.quantization.utils.config_utils import (
++    checkpoint_shard_names,
++)
+ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+ 
+ if TYPE_CHECKING:
+@@ -190,10 +193,12 @@ class INCConfigParser:
+                 )
+ 
+         if self._config.extra_config:
+-            for fusion_key, sub_keys in self._config.packed_modules_mapping.items():
++            fused_mapping = self._config.packed_modules_mapping
++            for fusion_key in fused_mapping:
+                 if fusion_key in layer_name and layer_name.count(fusion_key) == 1:
+                     sub_names = [
+-                        layer_name.replace(fusion_key, sub_key) for sub_key in sub_keys
++                        layer_name.replace(fusion_key, sub_key)
++                        for sub_key in checkpoint_shard_names(fused_mapping, fusion_key)
+                     ]
+                     # Only trigger if at least one sub_name is explicitly
+                     # configured in extra_config (via exact match or regex).
+diff --git a/vllm/model_executor/layers/quantization/modelopt.py b/vllm/model_executor/layers/quantization/modelopt.py
+index d39cba2..3e0ecbb 100644
+--- a/vllm/model_executor/layers/quantization/modelopt.py
++++ b/vllm/model_executor/layers/quantization/modelopt.py
+@@ -82,6 +82,9 @@ from vllm.model_executor.layers.quantization.base_config import (
+ )
+ from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
++from vllm.model_executor.layers.quantization.utils.config_utils import (
++    checkpoint_shard_names,
++)
+ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+     trtllm_nvfp4_hidden_alignment,
+ )
+@@ -2312,7 +2315,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
+             values: set[Any] = set()
+             base = prefix.rsplit(".", 1)[0]
+             for base_candidate in self._quantized_layer_prefix_candidates(base):
+-                for shard_name in self.packed_modules_mapping[proj_name]:
++                for shard_name in checkpoint_shard_names(
++                    self.packed_modules_mapping, proj_name
++                ):
+                     shard_prefix = f"{base_candidate}.{shard_name}"
+                     if shard_prefix in self.quantized_layers:
+                         values.add(value(self.quantized_layers[shard_prefix]))
+diff --git a/vllm/model_executor/layers/quantization/quark/quark.py b/vllm/model_executor/layers/quantization/quark/quark.py
+index 5ecfe5f..f1bcf60 100644
+--- a/vllm/model_executor/layers/quantization/quark/quark.py
++++ b/vllm/model_executor/layers/quantization/quark/quark.py
+@@ -48,6 +48,7 @@ from vllm.model_executor.layers.quantization.quark.utils import (
+     should_ignore_layer,
+ )
+ from vllm.model_executor.layers.quantization.utils.config_utils import (
++    checkpoint_shard_names,
+     find_matching_patterns,
+ )
+ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
+@@ -804,7 +805,9 @@ class QuarkConfig(QuantizationConfig):
+     ) -> dict[str, Any] | None:
+         proj_name = layer_name.split(".")[-1]
+         if proj_name in self.packed_modules_mapping:
+-            shard_proj_names = self.packed_modules_mapping[proj_name]
++            shard_proj_names = checkpoint_shard_names(
++                self.packed_modules_mapping, proj_name
++            )
+             shard_configs = []
+             for shard_proj_name in shard_proj_names:
+                 shard_name = layer_name.replace(proj_name, shard_proj_name)
+@@ -858,7 +861,9 @@ class QuarkConfig(QuantizationConfig):
+ 
+         proj_name = layer_name.split(".")[-1]
+         if proj_name in self.packed_modules_mapping:
+-            shard_proj_names = self.packed_modules_mapping[proj_name]
++            shard_proj_names = checkpoint_shard_names(
++                self.packed_modules_mapping, proj_name
++            )
+             shard_configs = []
+             for shard_proj_name in shard_proj_names:
+                 shard_name = layer_name.replace(proj_name, shard_proj_name)
+diff --git a/vllm/model_executor/layers/quantization/utils/config_utils.py b/vllm/model_executor/layers/quantization/utils/config_utils.py
+index 8da717f..d777906 100644
+--- a/vllm/model_executor/layers/quantization/utils/config_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/config_utils.py
+@@ -329,8 +329,12 @@ def is_shared_expert_quant_fse_compatible(
+ 
+         def get_projection_quant_configs(layer_name: str) -> list[object]:
+             module_prefix, _, projection_name = layer_name.rpartition(".")
+-            packed_projection_names = quant_config.packed_modules_mapping.get(
+-                projection_name, [projection_name]
++            packed_projection_names = (
++                checkpoint_shard_names(
++                    quant_config.packed_modules_mapping, projection_name
++                )
++                if projection_name in quant_config.packed_modules_mapping
++                else [projection_name]
+             )
+             return [
+                 quant_config.get_layer_quant_config_from_name(
+@@ -476,7 +480,7 @@ def find_matching_patterns(
+ 
+     shard_names = [
+         layer_name.replace(proj_name, shard_proj_name)
+-        for shard_proj_name in fused_mapping[proj_name]
++        for shard_proj_name in checkpoint_shard_names(fused_mapping, proj_name)
+     ]
+     per_shard_matches = [
+         {
+@@ -498,6 +502,19 @@ def get_layer_name_after_index(layer_name: str) -> str:
+     return layer_name
+ 
+ 
++def checkpoint_shard_names(
++    fused_mapping: Mapping[str, list[str]], fused_name: str
++) -> list[str]:
++    """Shards of the fused module `fused_name` that checkpoints store.
++
++    Names starting with `_` are pseudo-shards, such as output padding appended
++    to a merged linear: they have no checkpoint tensor and no quantization
++    settings of their own, so they take part in neither ignore nor target
++    matching.
++    """
++    return [name for name in fused_mapping[fused_name] if not name.startswith("_")]
++
++
+ def is_equal_or_regex_match(
+     value: str,
+     target: str,
+diff --git a/vllm/model_executor/layers/quantization/utils/gptq_utils.py b/vllm/model_executor/layers/quantization/utils/gptq_utils.py
+index 7f012de..78c44bc 100644
+--- a/vllm/model_executor/layers/quantization/utils/gptq_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/gptq_utils.py
+@@ -9,6 +9,9 @@ import regex as re
+ import torch
+ 
+ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
++from vllm.model_executor.layers.quantization.utils.config_utils import (
++    checkpoint_shard_names,
++)
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     ParallelLMHead,
+     UnquantizedEmbeddingMethod,
+@@ -157,7 +160,7 @@ def is_layer_gptq_quantized(
+     if proj_name in fused_mapping:
+         shard_prefixes = [
+             prefix.replace(proj_name, shard_proj_name)
+-            for shard_proj_name in fused_mapping[proj_name]
++            for shard_proj_name in checkpoint_shard_names(fused_mapping, proj_name)
+         ]
+ 
+         is_quantized = None
+diff --git a/vllm/model_executor/layers/quantization/utils/quant_utils.py b/vllm/model_executor/layers/quantization/utils/quant_utils.py
+index c4e176f..84f8e02 100644
+--- a/vllm/model_executor/layers/quantization/utils/quant_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/quant_utils.py
+@@ -14,6 +14,9 @@ from torch import fx
+ import vllm.envs as envs
+ from vllm.distributed.parallel_state import get_ep_group, get_tp_group
+ from vllm.logger import init_logger
++from vllm.model_executor.layers.quantization.utils.config_utils import (
++    checkpoint_shard_names,
++)
+ from vllm.platforms import current_platform
+ from vllm.scalar_type import ScalarType, scalar_types
+ 
+@@ -718,7 +721,7 @@ def is_layer_skipped(
+     elif proj_name in fused_mapping:
+         shard_prefixes = [
+             prefix.replace(proj_name, shard_proj_name)
+-            for shard_proj_name in fused_mapping[proj_name]
++            for shard_proj_name in checkpoint_shard_names(fused_mapping, proj_name)
+         ]
+ 
+         is_skipped = None
+diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+index 4823856..792822e 100644
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -26,10 +26,13 @@ import torch
+ from torch import nn
+ 
+ import vllm.envs as envs
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.linear import (
+     MergedColumnParallelLinear,
+     ReplicatedLinear,
++    UnquantizedLinearMethod,
+ )
++from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.model_executor.models.utils import maybe_prefix
+ from vllm.platforms import current_platform
+ 
+@@ -43,10 +46,14 @@ from .ops.hc import (
+     grouped_gemma_rmsnorm,
+     hc_combine,
+     hc_combine_norm,
++    hc_down_silu_fp8,
+     hc_down_silu_sm100,
+     hc_down_silu_sm100_supported,
++    hc_fp8_warmup_token_counts,
++    hc_fp8_weights_supported,
+     hc_gate_mix,
+     hc_silu,
++    hc_up_gate_mix_fp8,
+     hc_up_gate_mix_small_m_supported,
+     hc_up_gate_mix_tcgen05,
+     hc_up_gate_mix_tcgen05_supported,
+@@ -54,6 +61,54 @@ from .ops.hc import (
+     hc_up_gate_mix_triton_supported,
+ )
+ 
++logger = init_logger(__name__)
++
++
++def _channel_fp8_weight(layer: nn.Module) -> tuple[torch.Tensor, torch.Tensor] | None:
++    """`(weight [N, K], per-row FP32 scale [N])` if the quant method left `layer`
++    with a channel-wise FP8 weight, stored as [N, K] or as a [K, N] view."""
++    weight = getattr(layer, "weight", None)
++    scale = getattr(layer, "weight_scale", None)
++    rows = sum(getattr(layer, "output_partition_sizes", ()))
++    if (
++        not isinstance(weight, torch.Tensor)
++        or not isinstance(scale, torch.Tensor)
++        or weight.dtype != torch.float8_e4m3fn
++        or scale.dtype != torch.float32
++        or weight.dim() != 2
++        or scale.numel() != rows
++    ):
++        return None
++    if weight.shape[0] != rows:
++        weight = weight.t()
++    if weight.shape[0] != rows:
++        return None
++    return weight, scale.reshape(rows)
++
++
++def _unquantized_weight(layer: nn.Module, dtype: torch.dtype) -> torch.Tensor | None:
++    """`layer.weight` if it holds unquantized `dtype` values, else None."""
++    weight = getattr(layer, "weight", None)
++    if isinstance(weight, torch.Tensor) and weight.dtype == dtype:
++        return weight
++    return None
++
++
++def _replace_with_unquantized(
++    layer: nn.Module, weight: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype
++) -> None:
++    """Swap `layer`'s FP8 weight for its dequantized `dtype` copy."""
++    dequantized = (weight.float() * scale[:, None]).to(dtype).contiguous()
++    padding = getattr(layer, "padding_size", 0)
++    if padding:
++        # Padding rows have no checkpoint scale; keep them zero as at load.
++        dequantized[-padding:].zero_()
++    for name in ("weight_scale", "input_scale", "input_scale_ub"):
++        if hasattr(layer, name):
++            delattr(layer, name)
++    layer.weight = nn.Parameter(dequantized, requires_grad=False)
++    layer.quant_method = UnquantizedLinearMethod()
++
+ 
+ # ---------------------------------------------------------------------------
+ # Gated-residual variant
+@@ -78,6 +133,7 @@ class GatedResidual(nn.Module):
+         self,
+         config: HyperConnectionConfig,
+         use_combine: bool = True,
++        quant_config: QuantizationConfig | None = None,
+         prefix: str = "",
+     ) -> None:
+         super().__init__()
+@@ -111,29 +167,18 @@ class GatedResidual(nn.Module):
+                 padding_size=self.pad_size,
+                 bias=False,
+                 params_dtype=config.params_dtype,
+-                quant_config=None,
++                quant_config=quant_config,
+                 prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
+                 return_bias=False,
+                 disable_tp=True,
+             )
+-            weight = self.input_mix_weight_down_block_inject.weight
+-            self._use_hc_down_silu = (
+-                weight.shape[1] % 8 == 0
+-                and weight.dtype == torch.bfloat16
+-                and current_platform.has_device_capability(90)
+-            )
+-            self._use_hc_down_silu_sm100 = (
+-                not envs.VLLM_BATCH_INVARIANT
+-                and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
+-            )
+         else:
+-            self._use_hc_down_silu_sm100 = False
+             self.input_mix_weight_down = ReplicatedLinear(
+                 self.hyper_hidden_size,
+                 self.hc_lowrank,
+                 bias=False,
+                 params_dtype=config.params_dtype,
+-                quant_config=None,
++                quant_config=quant_config,
+                 prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                 return_bias=False,
+             )
+@@ -142,12 +187,44 @@ class GatedResidual(nn.Module):
+             self.hyper_hidden_size,
+             bias=False,
+             params_dtype=config.params_dtype,
+-            quant_config=None,
++            quant_config=quant_config,
+             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
+             return_bias=False,
+         )
+-        w_up = self.input_mix_weight_up.weight
++        # Set after loading when both projections hold channel-wise FP8
++        # weights the FP8 HC kernels support (see `process_weights_after_loading`).
++        self._use_hc_fp8 = False
++        self._select_bf16_kernels()
++
++    def _select_bf16_kernels(self) -> None:
++        """Enable the fused HC kernels that support the current weights. They
++        read each projection's unquantized `weight`; projections whose quant
++        method stores other parameters (e.g. WNA16 `weight_packed`) keep them
++        off."""
+         batch_invariant = envs.VLLM_BATCH_INVARIANT
++        dtype = self.config.params_dtype
++        self._use_hc_down_silu = False
++        self._use_hc_down_silu_sm100 = False
++        self._use_hc_up_gate_mix_small_m = False
++        self._use_hc_up_gate_mix_tcgen05 = False
++        self._use_hc_up_gate_mix_triton = False
++        weight = (
++            _unquantized_weight(self.input_mix_weight_down_block_inject, dtype)
++            if self.use_combine
++            else None
++        )
++        if weight is not None:
++            self._use_hc_down_silu = (
++                weight.shape[1] % 8 == 0
++                and weight.dtype == torch.bfloat16
++                and current_platform.has_device_capability(90)
++            )
++            self._use_hc_down_silu_sm100 = not batch_invariant and (
++                hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
++            )
++        w_up = _unquantized_weight(self.input_mix_weight_up, dtype)
++        if w_up is None:
++            return
+         self._use_hc_up_gate_mix_small_m = not batch_invariant and (
+             hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
+         )
+@@ -181,6 +258,21 @@ class GatedResidual(nn.Module):
+         if not self.use_combine:
+             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
+ 
++        if (
++            self._use_hc_fp8
++            and not envs.VLLM_BATCH_INVARIANT
++            and isinstance(
++                self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
++            )
++        ):
++            return hc_down_silu_fp8(
++                xn,
++                self._fp8_down_weight,
++                self._fp8_down_scale,
++                self.hc_lowrank,
++                self.hc_count,
++            )
++
+         num_tokens = xn.shape[0]
+         use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
+             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+@@ -209,12 +301,18 @@ class GatedResidual(nn.Module):
+     def _up_gate_mix(self, lowrank: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
+         """Up projection, sigmoid gate and gated mean over the HC streams."""
+         num_tokens = xn.shape[0]
+-        w_up = self.input_mix_weight_up.weight
++        # Only read by the fused kernels, which require an unquantized weight.
++        w_up = getattr(self.input_mix_weight_up, "weight", None)
+         # LoRA wraps the module after __init__; its delta must not be skipped.
+         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
+         sm100 = current_platform.is_device_capability_family(100)
+         sm90 = current_platform.is_device_capability(90)
+ 
++        if self._use_hc_fp8 and not lora and not envs.VLLM_BATCH_INVARIANT:
++            return hc_up_gate_mix_fp8(
++                lowrank, xn, self._fp8_up_weight, self._fp8_up_scale
++            )
++
+         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
+             if num_tokens <= 32:
+                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+@@ -234,6 +332,79 @@ class GatedResidual(nn.Module):
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+         return hc_gate_mix(xn, gate, self.hc_count)
+ 
++    def process_weights_after_loading(self) -> None:
++        """Runs after the projections' own quant methods. The fused HC kernels
++        read BF16 weights. Channel-wise FP8 projections use the FP8 HC kernels
++        where supported (SM121), and elsewhere are dequantized back to BF16 to
++        keep the fused kernels: at these sizes they are faster than the FP8
++        linear kernels. Other quantized projections use their Linear modules'
++        quant methods."""
++        self._use_hc_fp8 = False
++        up = self.input_mix_weight_up
++        down = (
++            self.input_mix_weight_down_block_inject
++            if self.use_combine
++            else self.input_mix_weight_down
++        )
++        dtype = self.config.params_dtype
++        if all(
++            getattr(proj, "weight", None) is not None and proj.weight.dtype == dtype
++            for proj in (up, down)
++        ):
++            return
++        linears = (MergedColumnParallelLinear, ReplicatedLinear)
++        up_fp8 = _channel_fp8_weight(up) if isinstance(up, linears) else None
++        down_fp8 = _channel_fp8_weight(down) if isinstance(down, linears) else None
++        if up_fp8 is not None and down_fp8 is not None:
++            if self._select_fp8_kernels(down, up_fp8, down_fp8):
++                return
++            _replace_with_unquantized(up, *up_fp8, dtype)
++            _replace_with_unquantized(down, *down_fp8, dtype)
++            logger.info_once("Dequantized FP8 HyperConnection weights to %s.", dtype)
++            self._select_bf16_kernels()
++            return
++        self._use_hc_down_silu = False
++        self._use_hc_down_silu_sm100 = False
++        self._use_hc_up_gate_mix_small_m = False
++        self._use_hc_up_gate_mix_tcgen05 = False
++        self._use_hc_up_gate_mix_triton = False
++
++    def _select_fp8_kernels(
++        self,
++        down: nn.Module,
++        up_fp8: tuple[torch.Tensor, torch.Tensor],
++        down_fp8: tuple[torch.Tensor, torch.Tensor],
++    ) -> bool:
++        """Use the FP8 weight-only HC kernels if they support these weights."""
++        if (
++            not self.use_combine
++            or not isinstance(down, MergedColumnParallelLinear)
++            or not hc_fp8_weights_supported(
++                up_fp8[0], down_fp8[0], self.hc_lowrank, self.hc_count
++            )
++        ):
++            return False
++        self._fp8_up_weight, self._fp8_up_scale = up_fp8
++        self._fp8_down_weight, self._fp8_down_scale = down_fp8
++        self._use_hc_fp8 = True
++        self._use_hc_down_silu = False
++        self._use_hc_down_silu_sm100 = False
++        self._use_hc_up_gate_mix_small_m = False
++        self._use_hc_up_gate_mix_tcgen05 = False
++        self._use_hc_up_gate_mix_triton = False
++        logger.info_once("Using FP8 weight-only HyperConnection kernels.")
++        if up_fp8[0].is_cuda:
++            # Compile every launch config now (Triton caches them process-wide),
++            # so the first request of each token-count bucket does not JIT.
++            width = self.hyper_hidden_size
++            for m in hc_fp8_warmup_token_counts():
++                xn = up_fp8[0].new_zeros(m, width, dtype=torch.bfloat16)
++                lowrank, _ = hc_down_silu_fp8(
++                    xn, *down_fp8, self.hc_lowrank, self.hc_count
++                )
++                hc_up_gate_mix_fp8(lowrank, xn, *up_fp8)
++        return True
++
+     def mix(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index a4ebedf..d462e90 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -157,12 +157,12 @@ _QWEN4_EXP_IGNORED_MISSING_SUFFIXES = [
+ # into adjacent logical shards of a MergedColumnParallelLinear.
+ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
+     orig_to_new_stacked={
+-        "hyper_connection.input_mix_weight_down.weight": (
+-            "hyper_connection.input_mix_weight_down_block_inject.weight",
++        "hyper_connection.input_mix_weight_down.": (
++            "hyper_connection.input_mix_weight_down_block_inject.",
+             0,
+         ),
+-        "hyper_connection.block_inject_weight.weight": (
+-            "hyper_connection.input_mix_weight_down_block_inject.weight",
++        "hyper_connection.block_inject_weight.": (
++            "hyper_connection.input_mix_weight_down_block_inject.",
+             1,
+         ),
+         "ple.key_proj": ("ple.kv_proj", 0),
+@@ -288,10 +288,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         )
+         self.attn_hyper_connection = GatedResidual(
+             hc_config,
++            quant_config=quant_config,
+             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
+         )
+         self.mlp_hyper_connection = GatedResidual(
+             hc_config,
++            quant_config=quant_config,
+             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
+         )
+ 
+@@ -497,6 +499,7 @@ class Qwen4ExpModel(nn.Module):
+             self.hyper_connection_mixer = GatedResidual(
+                 hc_config,
+                 use_combine=False,
++                quant_config=vllm_config.quant_config,
+                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
+             )
+         else:
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/hc.py b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+index f82d4ed..c64ad4c 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+@@ -224,6 +224,7 @@ def hc_down_silu_sm100(
+ def _hc_up_gate_mix_triton_kernel(
+     lowrank,
+     weight,
++    weight_scale,
+     xn,
+     output,
+     num_tokens,
+@@ -238,6 +239,7 @@ def _hc_up_gate_mix_triton_kernel(
+     BLOCK_M: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     BLOCK_K: tl.constexpr,
++    HAS_SCALE: tl.constexpr,
+ ):
+     # Each output tile needs matching features from all four HC streams.
+     HC: tl.constexpr = 4
+@@ -271,7 +273,12 @@ def _hc_up_gate_mix_triton_kernel(
+             + gate_cols[:, None] * stride_weight_n
+             + offset[None, :] * stride_weight_k,
+         )
++        if HAS_SCALE:
++            # FP8 weight-only: upcast in registers, scale rows after the GEMM.
++            w = w.to(a.dtype)
+         acc = tl.dot(a, tl.trans(w), acc)
++    if HAS_SCALE:
++        acc *= tl.load(weight_scale + gate_cols)[None, :]
+ 
+     # Match F.linear's rounded output and the original stream accumulation order.
+     gate = tl.sigmoid(acc.to(output.dtype.element_ty).to(tl.float32))
+@@ -351,14 +358,28 @@ def hc_up_gate_mix_triton(
+ 
+     Rounds the gate to the input dtype before the sigmoid, as F.linear does.
+     """
++    return _launch_up_gate_mix(lowrank, xn, w_up, None, 64, 128, 32, 4, 4)
++
++
++def _launch_up_gate_mix(
++    lowrank: torch.Tensor,
++    xn: torch.Tensor,
++    w_up: torch.Tensor,
++    w_scale: torch.Tensor | None,
++    block_m: int,
++    block_n: int,
++    block_k: int,
++    num_warps: int,
++    num_stages: int,
++) -> torch.Tensor:
+     hidden = xn.shape[1] // 4
+     rank = lowrank.shape[1]
+     out = xn.new_empty(xn.shape[0], hidden)
+-    block_m, block_n, block_k = 64, 128, 32
+     grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
+     _hc_up_gate_mix_triton_kernel[grid](
+         lowrank,
+         w_up,
++        w_scale,
+         xn,
+         out,
+         xn.shape[0],
+@@ -370,12 +391,217 @@ def hc_up_gate_mix_triton(
+         block_m,
+         block_n,
+         block_k,
+-        num_warps=4,
+-        num_stages=4,
++        HAS_SCALE=w_scale is not None,
++        num_warps=num_warps,
++        num_stages=num_stages,
+     )
+     return out
+ 
+ 
++# ---------------------------------------------------------------------------
++# FP8 weight-only HC projections (checkpoints with channel-wise FP8 HC weights)
++# ---------------------------------------------------------------------------
++# Decode reads every HC weight once per token while M stays tiny, so these
++# GEMMs are bandwidth-bound: E4M3 weights with one FP32 scale per output row
++# halve the bytes. Activations stay BF16; weights are upcast in registers.
++
++
++def hc_fp8_weights_supported(
++    w_up: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int
++) -> bool:
++    """Shapes and platforms the FP8 HC kernels handle.
++
++    Limited to SM121 (GB10, DGX Spark), the bandwidth-bound GPU where they were
++    measured faster than the BF16 HC kernels. On H100 they were slower, so
++    elsewhere FP8 HC weights are dequantized to BF16 at load.
++    """
++    width, up_rank = w_up.shape
++    return (
++        current_platform.is_cuda()
++        and current_platform.is_device_capability((12, 1))
++        and hc_count == 4
++        and up_rank == rank
++        and rank % 64 == 0
++        and width % 128 == 0
++        and w_down.shape[1] == width
++        and w_down.shape[0] >= rank + hc_count
++    )
++
++
++def hc_fp8_warmup_token_counts() -> tuple[int, ...]:
++    """One token count per FP8 HC launch config (up and down buckets)."""
++    bounds = sorted(
++        {m for m, _ in _HC_DOWN_FP8_CONFIGS} | {m for m, _ in _HC_UP_FP8_CONFIGS[:-1]}
++    )
++    return tuple(bounds) + (bounds[-1] + 1,)
++
++
++def hc_up_gate_mix_fp8(
++    lowrank: torch.Tensor,
++    xn: torch.Tensor,
++    w_up: torch.Tensor,
++    w_scale: torch.Tensor,
++) -> torch.Tensor:
++    """`hc_up_gate_mix_triton` with an FP8 weight and per-row FP32 scales."""
++    cfg = next(cfg for max_m, cfg in _HC_UP_FP8_CONFIGS if xn.shape[0] <= max_m)
++    return _launch_up_gate_mix(lowrank, xn, w_up, w_scale, *cfg)
++
++
++# max M -> (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages), tuned on GB10
++# (SM121) for Qwen4-35B-A3B (N=8192, K=256).
++_HC_UP_FP8_CONFIGS: tuple[tuple[int, tuple[int, int, int, int, int]], ...] = (
++    (16, (16, 64, 64, 4, 4)),
++    (32, (32, 64, 64, 4, 4)),
++    (64, (32, 64, 64, 4, 2)),
++    (256, (64, 128, 64, 4, 3)),
++    (1 << 62, (64, 128, 32, 4, 4)),
++)
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _hc_down_fp8_splitk_kernel(
++    x,
++    weight,
++    partial,
++    num_tokens,
++    stride_x_m: tl.constexpr,
++    stride_w_n: tl.constexpr,
++    N: tl.constexpr,
++    K_PER_SPLIT: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    """One (M tile, N tile, K split) partial of x @ w.T into FP32 `partial`."""
++    tile_m = tl.program_id(0)
++    tile_n = tl.program_id(1)
++    split = tl.program_id(2)
++    rows = (tile_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
++    cols = tile_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    k = tl.arange(0, BLOCK_K)
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for k0 in range(split * K_PER_SPLIT, (split + 1) * K_PER_SPLIT, BLOCK_K):
++        a = tl.load(
++            x + rows[:, None] * stride_x_m + (k0 + k)[None, :],
++            rows[:, None] < num_tokens,
++            other=0.0,
++        )
++        w = tl.load(
++            weight + cols[:, None] * stride_w_n + (k0 + k)[None, :],
++            cols[:, None] < N,
++            other=0.0,
++        )
++        acc = tl.dot(a, tl.trans(w.to(a.dtype)), acc)
++    tl.store(
++        partial + (split * num_tokens + rows[:, None]) * N + cols[None, :],
++        acc,
++        (rows[:, None] < num_tokens) & (cols[None, :] < N),
++    )
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _hc_down_fp8_epilogue_kernel(
++    partial,
++    weight_scale,
++    lowrank,
++    injection,
++    num_tokens,
++    N: tl.constexpr,
++    RANK: tl.constexpr,
++    HC: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    """Reduce split-K partials, scale, then `silu(bf16(acc) / HC)` for the
++    low-rank columns and `bf16(acc)` for the injection logits."""
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.arange(0, BLOCK)
++    mask = cols < N
++    acc = tl.zeros((BLOCK,), dtype=tl.float32)
++    for split in tl.static_range(SPLIT_K):
++        acc += tl.load(partial + (split * num_tokens + row) * N + cols, mask, other=0.0)
++    acc *= tl.load(weight_scale + cols, mask, other=0.0)
++    out = acc.to(lowrank.dtype.element_ty)
++    v = out.to(tl.float32) / HC
++    tl.store(lowrank + row * RANK + cols, v * tl.sigmoid(v), cols < RANK)
++    tl.store(
++        injection + row * HC + (cols - RANK),
++        out,
++        (cols >= RANK) & (cols < RANK + HC),
++    )
++
++
++# max M -> (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, num_warps, num_stages), tuned on
++# GB10 (SM121) for Qwen4-35B-A3B (K=8192, N=260). Larger M dequantizes instead.
++_HC_DOWN_FP8_CONFIGS: tuple[tuple[int, tuple[int, int, int, int, int, int]], ...] = (
++    (16, (16, 32, 128, 8, 4, 4)),
++    (64, (64, 32, 64, 16, 4, 4)),
++    (512, (64, 128, 64, 8, 4, 3)),
++    (1024, (64, 128, 64, 2, 4, 3)),
++)
++_HC_DOWN_FP8_MAX_M = _HC_DOWN_FP8_CONFIGS[-1][0]
++
++
++def hc_down_silu_fp8(
++    xn: torch.Tensor,
++    w_down: torch.Tensor,
++    w_scale: torch.Tensor,
++    rank: int,
++    hc_count: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Merged down+inject GEMM with an FP8 weight, then the HC SiLU epilogue.
++
++    Only the first `rank + hc_count` weight rows are read; padding rows are
++    skipped. Split-K keeps enough CTAs busy for the narrow (~260-row) output;
++    above `_HC_DOWN_FP8_MAX_M` tokens the weight is dequantized for cuBLAS.
++    """
++    assert xn.stride(1) == 1 and w_down.stride(1) == 1
++    num_tokens, k = xn.shape
++    n = rank + hc_count
++    if num_tokens > _HC_DOWN_FP8_MAX_M:
++        # Compute-bound prefill: one dequantized BF16 GEMM beats split-K.
++        w = (w_down[:n].float() * w_scale[:n, None]).to(xn.dtype)
++        down = torch.nn.functional.linear(xn, w)
++        return hc_silu(down[:, :rank], hc_count), down[:, rank:]
++    block_m, block_n, block_k, split_k, num_warps, num_stages = next(
++        cfg for max_m, cfg in _HC_DOWN_FP8_CONFIGS if num_tokens <= max_m
++    )
++    while split_k > 1 and k % (split_k * block_k):
++        split_k //= 2
++    partial = torch.empty(split_k, num_tokens, n, dtype=torch.float32, device=xn.device)
++    lowrank = xn.new_empty(num_tokens, rank)
++    injection = xn.new_empty(num_tokens, hc_count)
++    grid = (triton.cdiv(num_tokens, block_m), triton.cdiv(n, block_n), split_k)
++    _hc_down_fp8_splitk_kernel[grid](
++        xn,
++        w_down,
++        partial,
++        num_tokens,
++        xn.stride(0),
++        w_down.stride(0),
++        n,
++        k // split_k,
++        block_m,
++        block_n,
++        block_k,
++        num_warps=num_warps,
++        num_stages=num_stages,
++    )
++    _hc_down_fp8_epilogue_kernel[(num_tokens,)](
++        partial,
++        w_scale,
++        lowrank,
++        injection,
++        num_tokens,
++        n,
++        rank,
++        hc_count,
++        split_k,
++        triton.next_power_of_2(n),
++    )
++    return lowrank, injection
++
++
+ @triton.jit
+ def _hc_combine_kernel(
+     block_ptr,
