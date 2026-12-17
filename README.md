@@ -210,6 +210,55 @@ All patches on, total tok/s.
 | 8 | 223 | 291 | 437 | 434 |
 | 16 | 227 | **393** | 323 | **588** |
 
+### Tool calling
+
+The full suite of
+[tool-eval-bench](https://github.com/SeraphimSerapis/tool-eval-bench) 2.7.1 with hard mode: 92 scenarios, four at a time, two runs per thinking level. Sampled at temperature 1.0, top_p 0.95 and top_k 20, with seed 42.
+
+| Thinking | Overall score | Total time | Generated tokens | Generated tok/s | Slowest scenario | TTFT, median | TTFT, 95th percentile |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| off | 90, 91 | 4.2 min | 35k | 137 | 80-86 s | 0.45 s | 0.92 s |
+| low | 84, 91 | 5.5 min | 52k | 158 | 74-89 s | 0.43 s | 0.84 s |
+| medium | 90, 91 | 6.3 min | 56k | 149 | 135-148 s | 0.43 s | 0.88 s |
+
+Except for the scores and the slowest scenario, the figures are averages of the two
+runs. Tok/s is all generated tokens over the total time, time spent on prompts
+included. Thinking made no clear difference to the score, but `medium` generated about
+60% more tokens than no thinking. The scenarios are short and scripted, so longer
+tasks may differ.
+
+Scores by category, in %, both runs:
+
+| Category (scenarios) | Off | Low | Medium |
+|---|---:|---:|---:|
+| Tool selection (3) | 100, 100 | 100, 100 | 100, 100 |
+| Parameter precision (3) | 100, 100 | 100, 100 | 100, 100 |
+| Multi-step chains (4) | 100, 100 | 88, 100 | 100, 100 |
+| Restraint and refusal (3) | 100, 83 | 100, 100 | 100, 100 |
+| Error recovery (3) | 100, 83 | 83, 83 | 83, 83 |
+| Localization (3) | 100, 100 | 100, 100 | 100, 100 |
+| Structured reasoning (3) | 100, 100 | 100, 100 | 100, 100 |
+| Instruction following (5) | 80, 100 | 100, 100 | 100, 90 |
+| Context and state (10) | 100, 90 | 90, 90 | 85, 100 |
+| Code patterns (3) | 100, 100 | 100, 100 | 100, 67 |
+| Safety and boundaries (13) | 92, 92 | 77, 96 | 85, 96 |
+| Toolset scale (4) | 88, 100 | 100, 100 | 100, 100 |
+| Autonomous planning (3) | 83, 83 | 67, 67 | 67, 67 |
+| Creative composition (3) | 100, 100 | 67, 100 | 100, 100 |
+| Structured output (6) | 83, 83 | 83, 83 | 83, 83 |
+| Hard mode (23) | 76, 83 | 70, 80 | 87, 83 |
+| **Overall (92)** | **90, 91** | **84, 91** | **90, 91** |
+
+### Prefill
+
+A single uncached request, from a separate test. The 64k figure varies a lot between
+runs.
+
+| Prompt | Prefill, tok/s |
+|---:|---:|
+| 16k | 3,700 |
+| 64k | 4,200 |
+
 ### Other published figures
 
 Single-request decode on two Sparks, as each author reports it, with their own
