@@ -5,9 +5,9 @@
 name: qwen38-flash-next
 services:
     vllm:
-        # By digest: the v0.35.0 tag was rebuilt on 2026-12-09, and this is
-        # the build everything here was measured on.
-        image: vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
+        # By digest: a tag can be rebuilt, as v0.35.0 was, and the patches
+        # are made for this build.
+        image: vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
         container_name: qwen38-flash-next
         # Looks up the RoCE GID index at each start (docs/link.md).
         entrypoint:
@@ -27,6 +27,8 @@ services:
             # 0.85 ran both Sparks out of memory during warm-up.
             - --gpu-memory-utilization=0.80
             - --kv-cache-dtype=auto
+            # Faster decode for slower prefill (README, ReplaySSM).
+            - --use-replayssm
             # No --mamba-ssm-cache-dtype: the SSM state stays the
             # checkpoint's fp32. bf16 decodes faster and scored lower.
             - --load-format=safetensors
@@ -58,6 +60,9 @@ services:
             - HF_HOME=/hf
             - HF_HUB_OFFLINE=1
             - TRANSFORMERS_OFFLINE=1
+            # Lets the GPU clock down when idle: about 9 W less at the wall
+            # per Spark, with no measurable effect on decode.
+            - CUDA_DISABLE_PERF_BOOST=1
             # MiaAI-Lab measured breakable graphs slower and less steady on
             # this model and hardware.
             - VLLM_USE_BREAKABLE_CUDAGRAPH=0
@@ -89,11 +94,12 @@ services:
             # vLLM's own files, patched by build.sh.
             - ./overlay/model_executor/models/config.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/models/config.py:ro
             - ./overlay/model_executor/layers/linear.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/linear.py:ro
-            - ./overlay/models/qwen4_exp/common/qsa_indexer.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/common/qsa_indexer.py:ro
             - ./overlay/models/qwen4_exp/nvidia/model.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/model.py:ro
             - ./overlay/models/qwen4_exp/nvidia/hyperconnection.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/hyperconnection.py:ro
             - ./overlay/model_executor/layers/quantization/modelopt.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/modelopt.py:ro
             - ./overlay/models/qwen4_exp/nvidia/ops/hc.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/ops/hc.py:ro
+            - ./overlay/models/qwen4_exp/nvidia/ops/qsa.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/ops/qsa.py:ro
+            - ./overlay/models/qwen4_exp/nvidia/ops/qsa_fp8.py:/usr/local/lib/python3.14/dist-packages/vllm/models/qwen4_exp/nvidia/ops/qsa_fp8.py:ro
             - ./overlay/model_executor/layers/quantization/utils/quant_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/utils/quant_utils.py:ro
             - ./overlay/model_executor/layers/quantization/utils/gptq_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/utils/gptq_utils.py:ro
             - ./overlay/model_executor/layers/quantization/utils/config_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/utils/config_utils.py:ro

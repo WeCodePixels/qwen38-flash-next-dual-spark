@@ -24,7 +24,7 @@ PATCHES=(
     dflash-vllm66787.patch
     hc-fp8-vllm72110.patch
     dflash-draft-head-vllm71743.patch
-    qsa-ring-vllm71242.patch
+    qsa-sm121-vllm74416.patch
 )
 ROCE_FILES=(
     distributed/device_communicators/cuda_communicator.py

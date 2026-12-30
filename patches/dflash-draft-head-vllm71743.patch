@@ -1,8 +1,8 @@
 diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
-index 87851ae..168e60e 100644
+index 075af34..392ce7c 100644
 --- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
-@@ -6,9 +6,9 @@ from vllm.config import VllmConfig, replace
+@@ -10,9 +10,9 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
  from vllm.model_executor.model_loader import get_model
  from vllm.model_executor.model_loader.utils import get_draft_load_config
  from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
@@ -13,7 +13,7 @@ index 87851ae..168e60e 100644
  )
  
  
-@@ -60,16 +60,11 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+@@ -82,17 +82,13 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
      maybe_share_target_embed(dflash_model, draft_inner, target_inner)
  
      target_lm_head = get_target_lm_head(target_model, target_language_model)
@@ -28,14 +28,16 @@ index 87851ae..168e60e 100644
 -        if draft_lm_head is not None:
 -            del dflash_model.lm_head
 -        dflash_model.lm_head = target_lm_head
-+    share_target_lm_head(
++    shared_head = share_target_lm_head(
 +        dflash_model,
 +        target_lm_head,
 +        speculative_config.draft_lm_head_quantization,
 +        can_share=not getattr(dflash_model.config, "has_own_lm_head", False),
 +    )
- 
-     return dflash_model
++    if shared_head is not None:
+         # The shared head keeps the target's head dtype when the draft runs in
+         # its own dtype; DFlashSpeculator.to_head_dtype casts its input.
+         for module in dflash_model.modules():
 diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/config.py b/vllm/v1/worker/gpu/spec_decode/dflash2/config.py
 index 595ee4b..46ba703 100644
 --- a/vllm/v1/worker/gpu/spec_decode/dflash2/config.py
