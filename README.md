@@ -9,24 +9,22 @@ files patched and mounted over, not a custom build.
   [DFlash 2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2),
   6 tokens a step
 - **Context:** 262,144 tokens, the model's native length, with a KV cache of
-  roughly 2M tokens shared by up to 16 requests
+  about 2M tokens shared by up to 16 requests
 - **API:** OpenAI-compatible, with tool calls, reasoning and image input
 
 Performance:
 
 | Requests at once | Prose (tok/s) | Code (tok/s) |
 |---:|---:|---:|
-| 1 | 97 | 159 |
-| 2 | 128 | 232 |
-| 4 | 185 | 326 |
-| 8 | 291 | 434 |
-| 16 | 393 | 588 |
+| 1 | 93 | 167 |
+| 2 | 134 | 255 |
+| 4 | 197 | 353 |
+| 8 | 323 | 494 |
+| 16 | 499 | 724 |
 
-Each figure is the median of three runs from one server start, greedy, with thinking
-off. They were measured on vLLM 0.35.0, before the
-[move to 0.36.0](#vllm-0360-and-replayssm). On 0.36.0 we have only run 4 drafts and 8
-sequences so far, not the 6 and 16 set here: see the [known limits](#known-limits).
-The [benchmarks](#benchmarks) give the method and the caveats.
+Each figure is the average of two server starts, each the median of three runs,
+greedy, with thinking off. The first requests after a start are much slower. The
+[benchmarks](#benchmarks) give the method and the caveats.
 
 ## Hardware
 
@@ -175,9 +173,9 @@ with the model:
 ## Benchmarks
 
 Measured in December 2026 on our own pair. Each configuration was started once per
-session unless noted, so treat small differences as noise. Everything except
-[vLLM 0.36.0 and ReplaySSM](#vllm-0360-and-replayssm) was measured on vLLM 0.35.0,
-without ReplaySSM and the sparse attention patch.
+session unless noted, so treat small differences as noise. Everything except the
+table at the top and [vLLM 0.36.0 and ReplaySSM](#vllm-0360-and-replayssm) was
+measured on vLLM 0.35.0, without ReplaySSM and the sparse attention patch.
 
 How the figures were made:
 
@@ -195,13 +193,28 @@ How the figures were made:
   languages, two tries each, four at a time, thinking off. The score is the number
   passed by the second try.
 - **Long prompts:** 12 greedy requests that check whether the model still sees all
-  of a 10k, 60k and 200k-token prompt. All 12 passed at 16 sequences, and again on
-  0.36.0 at 8.
+  of a 10k, 60k and 200k-token prompt. All 12 passed on both 0.35.0 and
+  0.36.0 at 16 sequences.
 
 ### vLLM 0.36.0 and ReplaySSM
 
-Measured with 4 drafts and 8 sequences, not the recipe's 6 and 16. The average of two
-server starts.
+The recipe as it is, 6 drafts and 16 sequences, against the same settings on 0.35.0.
+Total tok/s. The 0.35.0 columns are from an earlier session and one server start, the
+0.36.0 ones the average of two starts, with ReplaySSM and the sparse attention patch.
+
+| Requests at once | Prose, 0.35.0 | Prose, 0.36.0 | Code, 0.35.0 | Code, 0.36.0 |
+|---:|---:|---:|---:|---:|
+| 1 | **97** | 93 | 159 | **167** |
+| 2 | 128 | **134** | 232 | **255** |
+| 4 | 185 | **197** | 326 | **353** |
+| 8 | 291 | **323** | 434 | **494** |
+| 16 | 393 | **499** | 588 | **724** |
+
+The single prose request made 86 and 100 tok/s in the two starts, so 0.35.0's lead
+there is noise.
+
+The next table separates the changes. It was measured in one session with 4 drafts and
+8 sequences, not the recipe's 6 and 16, and averages two server starts.
 
 | | 0.35.0 | 0.36.0 | 0.36.0, sparse attention patch and ReplaySSM |
 |---|---:|---:|---:|
@@ -306,7 +319,7 @@ prompts and test tools.
 
 | Source | Engine | Weights | One request, tok/s |
 |---|---|---|---|
-| This recipe | vLLM 0.35 | NVFP4, FP8 dense | 97 prose, 159 code |
+| This recipe | vLLM 0.36 | NVFP4, FP8 dense | 93 prose, 167 code |
 | [veloGB10](https://github.com/sf-stav/veloGB10/blob/main/docs/usage-guides/QWEN_38_FLASH_NEXT_SETUP.md) | veloGB10 | EXL3, 3.05 bits | 102.4 code (greedy), 86.7 story |
 | [ai-muninn](https://ai-muninn.com/en/blog/qwen38-flash-next-two-sparks-checkpoint) | vLLM | NVFP4 | 72.0 median |
 | [MiaAI-Lab](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Dual-DGX-Sparks-TensorFold) | TensorFold | NVFP4 | 67.4 prose |
@@ -315,10 +328,6 @@ prompts and test tools.
 
 ## Known limits
 
-- **0.36.0 is untested at 6 drafts and 16 sequences.** We run it with 4 and 8, so the
-  KV cache size above is an estimate. If requests run one at a time, a
-  [reported problem](https://github.com/vllm-project/vllm/issues/76060) of ReplaySSM
-  with DFlash on another model, remove `--use-replayssm`. We have not seen it.
 - **DFlash 2's effect on quality is only lightly tested.** We only used a small Aider 
   subset, and the results can vary from one run to another.
 - **The link setup is untested as written.** We ran the quick start from a fresh
