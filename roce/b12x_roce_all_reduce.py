@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """RoCEnante: the b12x one-shot RoCE collectives for multi-node TP on DGX Spark.
 
-local-inference-lab/vllm#597's adapter, ported to vLLM 0.35 and the runtime
+local-inference-lab/vllm#597's adapter, ported to vLLM 0.36 and the runtime
 FlashInfer 0.7.6 archives as ``b12x.comm.roce``. That runtime keeps
 API_VERSION 1 but runs a collective only through a prepared plan
 (``b12x.preparation``), so this prepares one at initialization, on every

@@ -2,28 +2,29 @@
 
 Serves NVIDIA's NVFP4 of
 [Qwen3.8-Flash-Next](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)
-from two DGX Sparks joined by one ConnectX-7 cable. It is the stock `vllm/vllm-openai:v0.35.0` image with a few of its Python
+from two DGX Sparks joined by one ConnectX-7 cable. It is the stock `vllm/vllm-openai:v0.36.0` image with a few of its Python
 files patched and mounted over, not a custom build.
 
 - **Drafting:** incoai's
   [DFlash 2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2),
   6 tokens a step
-- **Context:** 262,144 tokens, the model's native length, with about 1.4M tokens
-  of KV cache shared by up to 16 requests
+- **Context:** 262,144 tokens, the model's native length, with a KV cache of
+  about 2M tokens shared by up to 16 requests
 - **API:** OpenAI-compatible, with tool calls, reasoning and image input
 
 Performance:
 
 | Requests at once | Prose (tok/s) | Code (tok/s) |
 |---:|---:|---:|
-| 1 | 97 | 159 |
-| 2 | 128 | 232 |
-| 4 | 185 | 326 |
-| 8 | 291 | 434 |
-| 16 | 393 | 588 |
+| 1 | 93 | 167 |
+| 2 | 134 | 255 |
+| 4 | 197 | 353 |
+| 8 | 323 | 494 |
+| 16 | 499 | 724 |
 
-Each figure is the median of three runs from one server start, greedy, with thinking
-off. The [benchmarks](#benchmarks) give the method and the caveats.
+Each figure is the average of two server starts, each the median of three runs,
+greedy, with thinking off. The first requests after a start are much slower. The
+[benchmarks](#benchmarks) give the method and the caveats.
 
 ## Hardware
 
@@ -80,15 +81,20 @@ off. The [benchmarks](#benchmarks) give the method and the caveats.
    log:
 
    ```bash
-   docker logs qwen38-flash-next 2>&1 | grep -E 'RoCEnante all-(reduce|gather) is live|FP8 weight-only HyperConnection|nvfp4 copy of the lm_head|QSA ring capacity'
+   docker logs qwen38-flash-next 2>&1 | grep -E 'RoCEnante all-(reduce|gather) is live|FP8 weight-only HyperConnection|nvfp4 copy of the lm_head|ReplaySSM verifies'
    ```
 
-   vLLM also warns that `VLLM_ENABLE_ROCE_ALLREDUCE` is an unknown environment
-   variable. That is harmless: the patched files read it.
+   The sparse attention patch logs nothing. vLLM also warns that
+   `VLLM_ENABLE_ROCE_ALLREDUCE` is an unknown environment variable. That is
+   harmless: the patched files read it.
 
 The API listens on every interface of the head, port 8000. The key protects the
 `/v1` routes only, not `/health` or `/metrics`, so keep the port off untrusted
 networks.
+
+To update an existing setup, run `git pull` and `./build.sh` on both Sparks, then
+recreate both containers with `up -d --force-recreate`. The models and the converted
+checkpoint are kept.
 
 ## What is changed, and why
 
@@ -102,12 +108,12 @@ the wrong place.
 
 | Patch | Upstream | Why |
 |---|---|---|
-| `dflash-vllm66787` | [#66787](https://github.com/vllm-project/vllm/pull/66787) | 0.35.0 has DFlash 2, but not for this model |
+| `dflash-vllm66787` | [#66787](https://github.com/vllm-project/vllm/pull/66787) | 0.36.0 has DFlash 2, but not for this model |
 | `hc-fp8-vllm72110` | [#72279](https://github.com/vllm-project/vllm/pull/72279), [#72110](https://github.com/vllm-project/vllm/pull/72110) | Halves the HyperConnection weights read at every step |
 | `dflash-draft-head-vllm71743` | [#71743](https://github.com/vllm-project/vllm/pull/71743) | Gives the drafter a smaller, NVFP4 copy of the output head |
-| `qsa-ring-vllm71242` | [#71242](https://github.com/vllm-project/vllm/pull/71242) | Allows more than 4 drafts |
+| `qsa-sm121-vllm74416` | [#74416](https://github.com/vllm-project/vllm/pull/74416) | Tunes the sparse attention for the Spark's GPU |
 
-None of these is in vLLM 0.35.0. [patches/README.md](patches/README.md) has the state
+None of these is in vLLM 0.36.0. [patches/README.md](patches/README.md) has the state
 and authors of each pull request, and what each port leaves out.
 
 ### One-shot RoCE all-reduce
@@ -116,12 +122,21 @@ Every decode step exchanges many small tensors between the Sparks, where latency
 matters more than bandwidth. `roce/` sends the tensor-parallel ones as single RDMA
 writes instead of through NCCL. It adapts
 [local-inference-lab/vllm#597](https://github.com/local-inference-lab/vllm/pull/597)
-to 0.35.0. The transport itself,
+to 0.36.0. The transport itself,
 [b12x](https://github.com/local-inference-lab/b12x)'s RoCEnante, is already in the
 image. Expert-parallel traffic stays on NCCL.
 
 When we added it, before DFlash 2, decode rose 10-20%. Set
 `VLLM_ENABLE_ROCE_ALLREDUCE=0` in both compose files to turn it off.
+
+### ReplaySSM
+
+`--use-replayssm` is a vLLM option, off by default. The linear-attention layers then
+keep their recent inputs and replay them, instead of storing their full state at
+every step. Together with the sparse attention patch it raised throughput by 4-6%
+over plain 0.36.0 and slowed prefill, by about 18% at 16k tokens and 5% at 64k:
+[the figures](#vllm-0360-and-replayssm). If prefill matters more to you, remove the
+flag from both compose files.
 
 ### FP8 dense projections
 
@@ -158,7 +173,9 @@ with the model:
 ## Benchmarks
 
 Measured in December 2026 on our own pair. Each configuration was started once per
-session unless noted, so treat small differences as noise.
+session unless noted, so treat small differences as noise. Everything except the
+table at the top and [vLLM 0.36.0 and ReplaySSM](#vllm-0360-and-replayssm) was
+measured on vLLM 0.35.0, without ReplaySSM and the sparse attention patch.
 
 How the figures were made:
 
@@ -176,7 +193,43 @@ How the figures were made:
   languages, two tries each, four at a time, thinking off. The score is the number
   passed by the second try.
 - **Long prompts:** 12 greedy requests that check whether the model still sees all
-  of a 10k, 60k and 200k-token prompt. All 12 passed at 16 sequences.
+  of a 10k, 60k and 200k-token prompt. All 12 passed on both 0.35.0 and
+  0.36.0 at 16 sequences.
+
+### vLLM 0.36.0 and ReplaySSM
+
+The recipe as it is, 6 drafts and 16 sequences, against the same settings on 0.35.0.
+Total tok/s. The 0.35.0 columns are from an earlier session and one server start, the
+0.36.0 ones the average of two starts, with ReplaySSM and the sparse attention patch.
+
+| Requests at once | Prose, 0.35.0 | Prose, 0.36.0 | Code, 0.35.0 | Code, 0.36.0 |
+|---:|---:|---:|---:|---:|
+| 1 | **97** | 93 | 159 | **167** |
+| 2 | 128 | **134** | 232 | **255** |
+| 4 | 185 | **197** | 326 | **353** |
+| 8 | 291 | **323** | 434 | **494** |
+| 16 | 393 | **499** | 588 | **724** |
+
+The single prose request made 86 and 100 tok/s in the two starts, so 0.35.0's lead
+there is noise.
+
+The next table separates the changes. It was measured in one session with 4 drafts and
+8 sequences, not the recipe's 6 and 16, and averages two server starts.
+
+| | 0.35.0 | 0.36.0 | 0.36.0, sparse attention patch and ReplaySSM |
+|---|---:|---:|---:|
+| 1 conversation, tok/s | 56 | 55 | **57** |
+| 4 conversations, tok/s | 97 | 99 | **105** |
+| 8 conversations, tok/s | 120 | 122 | **130** |
+| Coding decode, tok/s | 119 | 121 | **127** |
+| Thinking decode, tok/s | 97 | 94 | **102** |
+| Prefill at 16k, tok/s | 4,160 | **4,610** | 3,760 |
+| Prefill at 64k, tok/s | 4,390 | **4,620** | 4,410 |
+| KV cache, tokens | 1.47M | 2.00M | **2.22M** |
+
+The conversations are long agent sessions, replayed turn by turn. Their figures are
+total generated tokens over the whole time, prompts included, so they are far below
+the short-prompt figures.
 
 ### MTP against DFlash 2
 
@@ -266,7 +319,7 @@ prompts and test tools.
 
 | Source | Engine | Weights | One request, tok/s |
 |---|---|---|---|
-| This recipe | vLLM 0.35 | NVFP4, FP8 dense | 97 prose, 159 code |
+| This recipe | vLLM 0.36 | NVFP4, FP8 dense | 93 prose, 167 code |
 | [veloGB10](https://github.com/sf-stav/veloGB10/blob/main/docs/usage-guides/QWEN_38_FLASH_NEXT_SETUP.md) | veloGB10 | EXL3, 3.05 bits | 102.4 code (greedy), 86.7 story |
 | [ai-muninn](https://ai-muninn.com/en/blog/qwen38-flash-next-two-sparks-checkpoint) | vLLM | NVFP4 | 72.0 median |
 | [MiaAI-Lab](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Dual-DGX-Sparks-TensorFold) | TensorFold | NVFP4 | 67.4 prose |
@@ -289,8 +342,7 @@ prompts and test tools.
   can differ.
 - **The drafter sees text only.** Image input works, but the drafter does not see
   the images.
-- **The image is pinned by digest.** The `v0.35.0` tag was rebuilt on 2026-12-09,
-  after we pulled it, and we have not tested the rebuilt image. With any other
+- **The image is pinned by digest,** because a tag can be rebuilt. With any other
   version, expect the patches to need porting.
 
 ## Credits
